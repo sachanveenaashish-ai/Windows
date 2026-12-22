@@ -2,7 +2,6 @@ name: Build Jarvis for Windows
 
 on:
   push:
-    branches: [windows]
   workflow_dispatch:
 
 permissions:
@@ -18,12 +17,39 @@ jobs:
         with:
           node-version: 22
 
-      - name: Unzip project
-        shell: pwsh
+      - name: Find the newest Jarvis project
+        shell: bash
         run: |
-          $zip = Get-ChildItem -Filter 'jarvis-windows*.zip' | Sort-Object LastWriteTime | Select-Object -Last 1
-          if (-not $zip) { throw 'Upload jarvis-windows.zip to the root of the windows branch first' }
-          Expand-Archive $zip.FullName -DestinationPath project
+          cat > "$RUNNER_TEMP/find.py" <<'PY'
+          import glob, json, os, shutil, sys, tempfile, zipfile
+          found = []
+          def look(root):
+              for dp, dn, fn in os.walk(root):
+                  dn[:] = [d for d in dn if d not in ('node_modules', '.git', 'project', 'dist')]
+                  if 'package.json' in fn:
+                      try:
+                          p = json.load(open(os.path.join(dp, 'package.json'), encoding='utf-8'))
+                      except Exception:
+                          continue
+                      if p.get('name') == 'jarvis-desktop' and os.path.isdir(os.path.join(dp, 'app')):
+                          found.append((tuple(int(x) for x in p['version'].split('.')), dp))
+          look('.')
+          for z in glob.glob('**/*.zip', recursive=True):
+              try:
+                  d = tempfile.mkdtemp()
+                  zipfile.ZipFile(z).extractall(d)
+                  look(d)
+              except Exception as e:
+                  print('Could not open', z, e)
+          if not found:
+              print('::error::No Jarvis project found. Upload jarvis-windows.zip to this branch.')
+              print('Files here:', os.listdir('.'))
+              sys.exit(1)
+          version, src = max(found)
+          print('Building version', '.'.join(map(str, version)), 'from', src)
+          shutil.copytree(src, 'project', ignore=shutil.ignore_patterns('node_modules', 'dist', '.git', '.github', 'project'))
+          PY
+          python "$RUNNER_TEMP/find.py"
 
       - name: Build installer
         working-directory: project
@@ -48,6 +74,13 @@ jobs:
             tail -n 60 build.log 2>/dev/null
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep a copy on this run page
+        uses: actions/upload-artifact@v4
+        with:
+          name: JarvisSetup
+          path: project/dist/JarvisSetup.exe
+          if-no-files-found: error
 
       - name: Publish to Releases
         uses: softprops/action-gh-release@v2
